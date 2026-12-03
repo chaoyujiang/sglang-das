@@ -3613,6 +3613,9 @@ class UnifiedRadixCache(BasePrefixCache):
             ack = cc.ack_load_queue.pop(0)
             ack.finish_event.synchronize()
             for ack_id in ack.node_ids:
+                if ack_id == -1:
+                    # Operation-owned L2-Only tail; no radix node owns this DMA.
+                    continue
                 if (
                     self.buffer_pipeline is not None
                     and self.buffer_pipeline.try_finish_load_back(ack_id)

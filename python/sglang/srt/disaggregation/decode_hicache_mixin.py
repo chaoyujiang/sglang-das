@@ -154,7 +154,7 @@ class DecodeHiCachePreallocMixin:
 
     def _hicache_pending_restore_tokens(self) -> int:
         """Total device tokens reserved for pending HiCache L2/L3 load_back."""
-        if not self.scheduler.enable_decode_hicache:
+        if not self.scheduler.enable_decode_hicache or getattr(self, "_l2_only", False):
             return 0
         return sum(
             dr.prefix_match.restore_token_count

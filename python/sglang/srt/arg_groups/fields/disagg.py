@@ -86,6 +86,12 @@ class Disagg(msgspec.Struct):
         bool,
         "Enable radix cache on decode server (PD mode). Caches KV prefixes to avoid redundant transfers. Incompatible with --enable-hisparse, --disaggregation-transfer-backend fake, and speculative algorithms other than EAGLE, EAGLE3, and DSPARK. HCU DeepSeek-V4 speculative support remains experimental.",
     ] = False
+    disaggregation_decode_l2_only_radix_cache: A[
+        bool,
+        "Stage PD decode FULL KV in HiCache host memory before allocating device rows. "
+        "V4.1 port of PR #38292; requires decode radix, layer_first HiCache, "
+        "request-window SWA and Mooncake/NIXL.",
+    ] = False
     disaggregation_decode_enable_offload_kvcache: A[
         bool, "Enable async KV cache offloading on decode server (PD mode)."
     ] = False

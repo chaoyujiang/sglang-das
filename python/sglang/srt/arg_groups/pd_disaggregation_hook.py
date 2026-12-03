@@ -44,6 +44,39 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
     """Validate and normalize PD-disaggregation server args."""
     cfg = resolving_view(server_args)
 
+    if cfg.disaggregation_decode_l2_only_radix_cache:
+        if (
+            cfg.disaggregation_mode != "decode"
+            or not cfg.disaggregation_decode_enable_radix_cache
+            or not cfg.enable_hierarchical_cache
+            or cfg.hicache_mem_layout != "layer_first"
+            or cfg.disaggregation_transfer_backend not in ("mooncake", "nixl")
+            or cfg.disaggregation_decode_host_receive_threshold < 1
+            or cfg.enable_hisparse
+            or cfg.enable_pd_role_switch
+            or cfg.hicache_storage_backend is not None
+            or cfg.hicache_host_memory_mode != "cache"
+            or cfg.pp_size != 1
+            or envs.SGLANG_DISAGG_STAGING_BUFFER.get()
+        ):
+            raise ValueError(
+                "V4.1 L2-Only requires decode radix, layer_first HiCache, "
+                "Mooncake/NIXL, PP=1, without host-receive/HiSparse/L3/role-switch/staging"
+            )
+        model_config = model_config_of(resolved_view(server_args))
+        if model_config.hf_config.model_type != "deepseek_v41":
+            raise ValueError(
+                "This forward port of L2-Only is validated for DeepSeek V4.1 only"
+            )
+        if not cfg.enable_encoder_swa_bounded_replay:
+            raise ValueError(
+                "V4.1 L2-Only requires --enable-encoder-swa-bounded-replay"
+            )
+        if not envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE.get():
+            raise ValueError(
+                "L2-Only requires deferred decode KV release for RDMA lifetime safety"
+            )
+
     # "mooncake_tcp" is mooncake with the TCP transport forced: set MC_FORCE_TCP
     # so mooncake installs TcpTransport instead of RDMA, rewrite the backend to
     # mooncake, and skip RDMA HCA selection. Must run before backend-name checks.

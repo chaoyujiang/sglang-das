@@ -253,6 +253,12 @@ def _hip_runtime() -> ctypes.CDLL:
     lib.hipHostFree.restype = ctypes.c_int
     lib.hipGetErrorString.argtypes = [ctypes.c_int]
     lib.hipGetErrorString.restype = ctypes.c_char_p
+    lib.hipHostGetDevicePointer.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_void_p,
+        ctypes.c_uint,
+    ]
+    lib.hipHostGetDevicePointer.restype = ctypes.c_int
     return lib
 
 
@@ -377,17 +383,7 @@ def _hip_host_get_device_pointer(host_ptr: int) -> int:
 
     global _HIP_RT
     if _HIP_RT is None:
-        last_err = None
-        for lib in ("libamdhip64.so", "libamdhip64.so.6", "libamdhip64.so.5"):
-            try:
-                _HIP_RT = ctypes.CDLL(lib)
-                break
-            except OSError as e:  # noqa: PERF203
-                last_err = e
-        if _HIP_RT is None:
-            raise RuntimeError(
-                f"Failed to load the HIP runtime for hipHostGetDevicePointer: {last_err}"
-            )
+        _HIP_RT = _hip_runtime()
 
     dev_ptr = ctypes.c_void_p()
     # hipError_t hipHostGetDevicePointer(void** devPtr, void* hstPtr, unsigned int flags)

@@ -30,8 +30,8 @@ from sglang.srt.managers.schedule_batch import (
     mamba_lazy_spec_in_window,
 )
 from sglang.srt.mem_cache.common import (
-    free_swa_out_of_window_slots,
     checkpoint_kv_cache,
+    free_swa_out_of_window_slots,
     release_kv_cache,
 )
 from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -204,6 +204,12 @@ class SchedulerBatchResultProcessor:
         # prompt-once flag was armed (decode.py), so get_fill_ids() already
         # returns exactly the committed prompt snapshot.
         prompt_fill_ids = req.get_fill_ids()
+        # L2-only admission owns the live SWA tail separately. Never donate
+        # FULL pages under that tail: a duplicate FULL-prefix merge would
+        # replace their mapping and orphan the request's private SWA page.
+        prompt_limit = getattr(req, "dsv4_decode_radix_cache_prompt_limit", None)
+        if prompt_limit is not None:
+            prompt_fill_ids = prompt_fill_ids[:prompt_limit]
         tree_core = getattr(self.tree_cache, "tree_core", None)
         is_eagle = getattr(
             self.tree_cache, "is_eagle", getattr(tree_core, "is_eagle", False)
@@ -233,7 +239,12 @@ class SchedulerBatchResultProcessor:
         req.kv.set_evicted_seqlen(ComponentType.SWA, radix_key_len)
         req.force_radix_leaf_creation = True
         try:
-            checkpoint_kv_cache(req, self.tree_cache)
+            if prompt_limit is None:
+                checkpoint_kv_cache(req, self.tree_cache)
+            else:
+                req.allow_radix_cache_insert_once = False
+                self.tree_cache.checkpoint(req, up_to=min(req.extend_end, prompt_limit))
+                req.prefix_len = req.extend_end
             # The donated leaf is full-only, so this request's SWA tail is
             # private and looks free to release outright. It is not: the request
             # keeps decoding and its sliding window still reaches back into the
@@ -242,9 +253,7 @@ class SchedulerBatchResultProcessor:
             # for (pool leak). Use the tracked window-aware helper, which stops
             # at max(window, page) and records swa_evicted_seqlen so the
             # end-of-request path releases the remainder.
-            window_size = int(
-                getattr(self.model_config, "sliding_window_size", 0) or 0
-            )
+            window_size = int(getattr(self.model_config, "sliding_window_size", 0) or 0)
             if window_size > 0 and prompt_len > 0:
                 free_swa_out_of_window_slots(
                     req,

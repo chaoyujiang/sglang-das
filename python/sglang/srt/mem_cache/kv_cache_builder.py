@@ -382,7 +382,11 @@ def build_kv_cache(
     ):
         if _is_hcu and getattr(model_config, "is_deepseek_v4_arch", False):
             if is_hybrid_swa:
-                if enable_hierarchical_cache:
+                if enable_hierarchical_cache and not (
+                    isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool)
+                    and token_to_kv_pool.request_window is not None
+                    and getattr(token_to_kv_pool, "swa_kv_pool", None) is None
+                ):
                     raise ValueError(
                         "--disaggregation-decode-enable-radix-cache with sliding "
                         "window attention (SWA) models currently supports only "
@@ -399,7 +403,11 @@ def build_kv_cache(
                             "SGLANG_EXPERIMENTAL_DSV4_DECODE_RADIX_CACHE=1 to enable "
                             "the conservative L1-only path."
                         )
-                    if enable_hierarchical_cache:
+                    if enable_hierarchical_cache and not (
+                        isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool)
+                        and token_to_kv_pool.request_window is not None
+                        and getattr(token_to_kv_pool, "swa_kv_pool", None) is None
+                    ):
                         raise ValueError(
                             "DeepSeek-V4 decode-side radix cache currently supports "
                             "only device-resident L1 cache. Disable hierarchical "

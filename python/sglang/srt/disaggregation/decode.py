@@ -27,6 +27,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import math
+import os
 import time
 from collections import deque
 from concurrent.futures import Future
@@ -385,6 +386,8 @@ class DecodeRequest:
         default_factory=PDHiddenRequestState.disabled
     )
 
+    l2_only_stage: Optional[L2OnlyStage] = None
+
     # HiCache Status
     prefix_match: Optional[DecodePrefixMatch] = None
     hicache_restored_kv_indices: Optional[torch.Tensor] = None
@@ -402,7 +405,14 @@ class DecodeRequest:
         return self.req.priority
 
 
-class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+from sglang.srt.disaggregation.decode_l2_only import (
+    DecodeL2OnlyPreallocMixin,
+    DecodeL2OnlyTransferMixin,
+    L2OnlyStage,
+)
+
+
+class DecodePreallocQueue(DecodeL2OnlyPreallocMixin, DecodeHiCachePreallocMixin):
     """
     Store the requests that are preallocating.
     """
@@ -474,6 +484,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 "SGLANG_DISAGG_STAGING_BUFFER is designed for non-MLA models "
                 "(e.g. GQA, MHA). MLA models should not set this flag."
             )
+        self._init_l2_only()
         self.kv_manager = self._init_kv_manager()
         self.transfer_queue.kv_manager = self.kv_manager
         if self.enable_staging:
@@ -875,6 +886,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 kv_args, self.token_to_kv_pool, self.draft_token_to_kv_pool
             )
 
+        self._configure_l2_only_wire(kv_args)
         kv_args.ib_device = get_disagg().disaggregation_ib_device
         kv_args.gpu_id = get_device().gpu_id
         kv_manager_class = get_kv_class(self.transfer_backend, KVClassType.MANAGER)
@@ -1831,9 +1843,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 swa_required_for_admission = full_required_for_admission
 
             if not self._prealloc_reservation_fits(
-                full_required_for_admission,
+                0 if self._l2_only else full_required_for_admission,
                 swa_required_for_admission,
-                full_allocatable_tokens=full_allocatable_tokens,
+                full_allocatable_tokens=max(0, full_allocatable_tokens)
+                if self._l2_only
+                else full_allocatable_tokens,
                 swa_allocatable_tokens=swa_allocatable_tokens,
             ):
                 if prefix_match is not None and prefix_match.l1_prefix_len > 0:
@@ -1845,7 +1859,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 reclaim_error = self._reclaim_swa_tail_capacity(
                     swa_len,
                     decode_req.req.rid,
-                    full_len=required_alloc_tokens,
+                    full_len=0 if self._l2_only else required_alloc_tokens,
                 )
                 if reclaim_error is not None:
                     if prefix_match is not None and prefix_match.l1_prefix_len > 0:
@@ -2091,12 +2105,31 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 if pp_size == 1:
                     pd_hidden_dst_indices = pd_hidden_dst_indices_by_pp.get(0)
 
-            dst_kv_indices = self._pre_alloc(
-                decode_req.req,
-                prefix_indices,
-                prefix_len,
-                total_prefix_len,
-            )
+            if self._l2_only:
+                dst_kv_indices = self._pre_alloc_l2_only(
+                    decode_req,
+                    prefix_indices,
+                    prefix_len,
+                    total_prefix_len,
+                    prefix_match,
+                )
+                if dst_kv_indices is None:
+                    # Neither destinations nor metadata have been published yet.
+                    if pd_hidden_dst_indices_by_pp:
+                        for indices in pd_hidden_dst_indices_by_pp.values():
+                            if indices:
+                                self.metadata_buffers.pd_hidden_pool.free(indices)
+                    decode_req.pd_hidden_state = PDHiddenRequestState.disabled()
+                    self.tree_cache.unlock(decode_req.req.lock)
+                    decode_req.req.lock = None
+                    break
+            else:
+                dst_kv_indices = self._pre_alloc(
+                    decode_req.req,
+                    prefix_indices,
+                    prefix_len,
+                    total_prefix_len,
+                )
             decode_req.pd_hidden_dst_indices = pd_hidden_dst_indices
             decode_req.pd_hidden_dst_indices_by_pp = pd_hidden_dst_indices_by_pp
             decode_req.pd_hidden_pp_slices = pd_hidden_pp_slices
@@ -2129,7 +2162,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             raw_kv_indices = self.req_to_token_pool.req_to_token[
                 decode_req.req.kv.req_pool_idx
             ][total_prefix_len:origin_input_len]
-            if self.scheduler.enable_hisparse:
+            if self._l2_only:
+                kv_indices = dst_kv_indices[: origin_input_len - total_prefix_len]
+            elif self.scheduler.enable_hisparse:
                 # Direct-to-host sends host/C4 rows; keep allocator.page_size
                 # logical and use the compressed page size only for these indices.
                 kv_transfer_page_size = getattr(
@@ -2160,6 +2195,21 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 ]
 
             def _swa_payload():
+                if self._l2_only:
+                    stage = decode_req.l2_only_stage
+                    window_start = page_align_floor(
+                        max(
+                            total_prefix_len,
+                            seq_len - self.token_to_kv_pool.sliding_window,
+                        ),
+                        page_size,
+                    )
+                    offset = window_start - stage.swa_start
+                    assert offset >= 0
+                    return kv_to_page_indices(
+                        stage.swa_indices[offset : offset + seq_len - window_start],
+                        page_size,
+                    )
                 request_window = getattr(self.token_to_kv_pool, "request_window", None)
                 window_size = (
                     self.scheduler.sliding_window_size
@@ -2957,6 +3007,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             # before forward and must not free duplicate prompt pages still
             # referenced by the current batch's out_cache_loc.
             req.dsv4_decode_radix_cache_prompt_len = req.kv.kv_committed_len
+            if uses_swa_tail:
+                # Keep the live draft SWA tail private in both receive modes.
+                req.dsv4_decode_radix_cache_prompt_limit = fill_len - swa_tail_len
             req.dsv4_decode_radix_cache_prompt_once = True
             req.skip_radix_cache_insert = True
         # Decode-disagg allocates before batch assembly, so it binds the prefix
@@ -3106,7 +3159,7 @@ def _generate_fake_prefill_handoff_output_id(req: Req) -> int:
     return int.from_bytes(digest, byteorder="little") % req.vocab_size
 
 
-class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+class DecodeTransferQueue(DecodeL2OnlyTransferMixin, DecodeHiCacheTransferMixin):
     """
     Store the requests that is polling kv
     """
@@ -3124,6 +3177,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         scheduler: Scheduler,
         tree_cache: BasePrefixCache,
     ):
+        self._init_l2_only()
         self.queue: List[DecodeRequest] = []
         self.gloo_group = get_parallel().attn_tp_group.cpu_group
         self.req_to_metadata_buffer_idx_allocator = req_to_metadata_buffer_idx_allocator
@@ -3821,7 +3875,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                     self.scheduler.hisparse_coordinator.request_finished(decode_req.req)
                 requires_host_drain = (
                     self.enable_host_receive and decode_req.host_staged
-                )
+                ) or decode_req.l2_only_stage is not None
                 deferrable = (
                     self.enable_deferred_kv_release
                     and decode_req.kv_receiver.kv_mgr.enable_deferred_decode_kv_release
@@ -4014,7 +4068,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 continue
             kv_mgr = decode_req.kv_receiver.kv_mgr
             drained = kv_mgr.is_abort_release_safe(room, required_acks)
-            if not drained and now < deadline:
+            if not drained and (now < deadline or decode_req.l2_only_stage is not None):
                 still_held.append(
                     (decode_req, start_time, deadline, idx, required_acks)
                 )
@@ -4411,6 +4465,10 @@ class SchedulerDisaggregationDecodeMixin:
                     req_conns, _ = self.disagg_decode_prealloc_queue.pop_preallocated()
                     self.disagg_decode_transfer_queue.extend(req_conns)
         finally:
+            if os.environ.get("SGLANG_L2_BENCH_PROBE_DIR"):
+                from sglang.srt.disaggregation.l2_bench_probe import sample
+
+                sample(self)
             elapsed_ms = (time.monotonic() - pd_t0) * 1000.0
             self._dp_scheduler_last_pd_ms = elapsed_ms
             # Soft PD budget for StepInfo observability only (no fail-fast).
