@@ -537,7 +537,11 @@ def _release_donated_swa_slots(req: Req, tree_cache: BasePrefixCache) -> None:
     # raises that watermark to cache_protected_len without freeing anything, so
     # for the donated prefix it reads as evicted while the slots are still held.
     indices = tree_cache.req_to_token_pool.req_to_token[req.kv.req_pool_idx, :donated]
-    allocator.free_swa(indices)
+    # This is a page-aligned kv-row prefix, rather than an arbitrary slot set.
+    # free_swa expands each supplied index to its whole page. One representative
+    # per page preserves the touched page set without a page_size-fold temporary
+    # allocation (about 2 GiB for a 1M-token prefix at page_size=256).
+    allocator.free_swa(indices[:: allocator.page_size])
 
 
 def _release_overallocated_kv_indices(

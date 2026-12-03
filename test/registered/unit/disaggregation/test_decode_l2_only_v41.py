@@ -313,6 +313,69 @@ class RestoreHarness(DecodeL2OnlyTransferMixin, DecodeHiCacheTransferMixin):
     pass
 
 
+class DonatedSWACleanupTests(unittest.TestCase):
+    def test_long_prefix_supplies_one_index_per_page_and_cleans_once(self):
+        from sglang.srt.mem_cache.common import _release_donated_swa_slots
+
+        donated = 1046784
+        row = torch.arange(donated + 512, dtype=torch.int64).unsqueeze(0)
+        allocator = NS(page_size=256, free_swa=MagicMock())
+        tree = NS(
+            token_to_kv_pool_allocator=allocator, req_to_token_pool=NS(req_to_token=row)
+        )
+        req = NS(dsv4_donated_swa_len=donated, kv=NS(holds_kv=True, req_pool_idx=0))
+        _release_donated_swa_slots(req, tree)
+        actual = allocator.free_swa.call_args.args[0]
+        self.assertEqual(actual.numel(), donated // 256)
+        self.assertTrue(torch.equal(actual, row[0, :donated:256]))
+        self.assertEqual(req.dsv4_donated_swa_len, 0)
+        _release_donated_swa_slots(req, tree)
+        allocator.free_swa.assert_called_once()
+
+    def test_page_representatives_release_sparse_peers_and_preserve_live_tail(self):
+        from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+        from sglang.srt.mem_cache.common import _release_donated_swa_slots
+
+        allocator = object.__new__(SWATokenToKVPoolAllocator)
+        allocator.page_size = 4
+        allocator._swa_req_ring = False
+        allocator.free_group = None
+        allocator.swa_attn_allocator = NS(
+            debug_mode=False, free=MagicMock(), available_size=lambda: 0, size=32
+        )
+        allocator.full_to_swa_index_mapping = torch.zeros(32, dtype=torch.int64)
+        allocator.full_to_swa_index_mapping[12:16] = torch.arange(8, 12)
+        allocator.full_to_swa_index_mapping[20:24] = torch.arange(16, 20)
+        # Physical full pages may be reordered; the second donated page is
+        # already tombstoned and the third page remains live/request-owned.
+        row = torch.tensor([[12, 13, 14, 15, 4, 5, 6, 7, 20, 21, 22, 23]])
+        tree = NS(
+            token_to_kv_pool_allocator=allocator, req_to_token_pool=NS(req_to_token=row)
+        )
+        req = NS(dsv4_donated_swa_len=8, kv=NS(holds_kv=True, req_pool_idx=0))
+        _release_donated_swa_slots(req, tree)
+        self.assertEqual(
+            allocator.swa_attn_allocator.free.call_args.args[0].tolist(),
+            list(range(8, 12)),
+        )
+        self.assertEqual(allocator.full_to_swa_index_mapping[12:16].tolist(), [0] * 4)
+        self.assertEqual(
+            allocator.full_to_swa_index_mapping[20:24].tolist(), list(range(16, 20))
+        )
+
+    def test_page_size_one_preserves_all_indices(self):
+        from sglang.srt.mem_cache.common import _release_donated_swa_slots
+
+        allocator = NS(page_size=1, free_swa=MagicMock())
+        row = torch.tensor([[7, 2, 9, 11]])
+        tree = NS(
+            token_to_kv_pool_allocator=allocator, req_to_token_pool=NS(req_to_token=row)
+        )
+        req = NS(dsv4_donated_swa_len=3, kv=NS(holds_kv=True, req_pool_idx=0))
+        _release_donated_swa_slots(req, tree)
+        self.assertEqual(allocator.free_swa.call_args.args[0].tolist(), [7, 2, 9])
+
+
 class RestoreTests(unittest.TestCase):
     def test_prompt_donation_never_includes_live_swa_pages(self):
         from array import array

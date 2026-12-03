@@ -71,6 +71,13 @@ The GPU eviction makes eligible dual-resident nodes into host-only leaves;
 in-flight prefix locks remain protected. Size the host pool with both prefix
 retention and in-flight staging in mind, respecting the node's shared GTT budget.
 
+Donated-prefix SWA cleanup passes one representative per full page to the
+set-shaped free API. Passing every token duplicates each page expansion and
+creates a roughly 2 GiB indexing temporary for a 1M prefix at page size 256.
+The representative path retains sparse/tombstoned-page handling and keeps the
+live request tail outside the donated prefix. This cleanup applies in both
+receive modes; it does not change KV-pool capacity.
+
 A 128K-input/1K-output test with 64K token hits reduced non-evictable FULL GPU
 occupancy in the original deployment, while end-to-end latency and throughput
 remained limited by a busy single prefill node. It did not establish a maximum
