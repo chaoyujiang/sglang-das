@@ -117,6 +117,7 @@ class AdmissionTests(unittest.TestCase):
         host = NS(
             alloc=MagicMock(return_value=torch.arange(32, 48) if host_ok else None),
             free=MagicMock(),
+            available_size=MagicMock(return_value=8),
         )
         swa = NS(
             alloc=MagicMock(return_value=torch.arange(64, 80) if swa_ok else None),
@@ -129,7 +130,9 @@ class AdmissionTests(unittest.TestCase):
             page_size=16, swa_attn_allocator=swa, full_attn_allocator=full
         )
         q.tree_cache = NS(
-            _all_reduce_attn_groups=lambda *a: None, evict_host=MagicMock()
+            _all_reduce_attn_groups=lambda *a: None,
+            evict_host=MagicMock(),
+            evict=MagicMock(),
         )
         q.req_to_token_pool = NS(alloc=MagicMock(return_value=[1]), write=MagicMock())
         q.l2_only_host_pool = host
@@ -152,6 +155,77 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(dr.l2_only_stage.swa_start, 32)
         self.assertEqual(dr.req.dsv4_decode_radix_cache_prompt_limit, 32)
         self.assertEqual(dr.req.kv.kv_allocated_len, 48)
+        q.tree_cache.evict_host.assert_not_called()
+        q.tree_cache.evict.assert_not_called()
+
+    def test_host_shortfall_reclaims_gpu_backed_host_leaves_before_retry(self):
+        q, dr, host, swa, full = self.make_queue()
+        state = {"gpu_copy": True, "free": 8}
+        events = []
+
+        def allocate(length):
+            events.append(("alloc", length))
+            return torch.arange(32, 48) if state["free"] >= length else None
+
+        def evict_host(length):
+            events.append(("host", length))
+            if not state["gpu_copy"]:
+                state["free"] += length
+
+        def evict_device(params):
+            events.append(("device", params.num_tokens))
+            state["gpu_copy"] = False
+
+        host.alloc.side_effect = allocate
+        host.available_size.side_effect = lambda: state["free"]
+        q.tree_cache.evict_host.side_effect = evict_host
+        q.tree_cache.evict.side_effect = evict_device
+        result = q._pre_alloc_l2_only(dr, torch.arange(32), 32, 32, None)
+        self.assertEqual(result.tolist(), list(range(32, 48)))
+        self.assertEqual(
+            events,
+            [("alloc", 16), ("host", 8), ("device", 8), ("host", 8), ("alloc", 16)],
+        )
+        full.alloc.assert_not_called()
+
+    def test_unreclaimable_host_shortfall_does_not_claim_swa_or_request(self):
+        q, dr, host, swa, full = self.make_queue(host_ok=False)
+        self.assertIsNone(q._pre_alloc_l2_only(dr, None, 0, 32, None))
+        self.assertEqual(host.alloc.call_count, 2)
+        self.assertEqual(q.tree_cache.evict_host.call_count, 2)
+        self.assertEqual(q.tree_cache.evict.call_args.args[0].num_tokens, 8)
+        swa.alloc.assert_not_called()
+        q.req_to_token_pool.alloc.assert_not_called()
+        self.assertIsNone(dr.l2_only_stage)
+
+    def test_host_prefix_lock_survives_reclaim_and_is_released_on_shortfall(self):
+        q, dr, host, swa, full = self.make_queue(host_ok=False)
+        node, params = object(), object()
+        q.tree_cache.inc_host_lock_ref = MagicMock(
+            return_value=NS(to_dec_params=lambda: params)
+        )
+        q.tree_cache.dec_host_lock_ref = MagicMock()
+
+        def reclaim(length):
+            q.tree_cache.inc_host_lock_ref.assert_called_once_with(node)
+            q.tree_cache.dec_host_lock_ref.assert_not_called()
+
+        q.tree_cache.evict_host.side_effect = reclaim
+        with patch(
+            "sglang.srt.mem_cache.common.match_kv_cache",
+            return_value=NS(best_match_node=node),
+        ):
+            self.assertIsNone(
+                q._pre_alloc_l2_only(
+                    dr,
+                    torch.arange(16),
+                    16,
+                    32,
+                    NS(l2_host_hit_length=16, last_device_node=object()),
+                )
+            )
+        q.tree_cache.dec_host_lock_ref.assert_called_once_with(node, params)
+        q.req_to_token_pool.alloc.assert_not_called()
 
     def test_swa_shortfall_rolls_back_host_without_claiming_request(self):
         q, dr, host, swa, full = self.make_queue(swa_ok=False)

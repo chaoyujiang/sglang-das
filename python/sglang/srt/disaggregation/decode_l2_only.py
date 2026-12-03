@@ -132,7 +132,13 @@ class DecodeL2OnlyPreallocMixin:
             req.prefix_len = prefix_len
         host = self.l2_only_host_pool.alloc(host_len)
         if host is None:
-            self.tree_cache.evict_host(host_len)
+            shortfall = host_len - self.l2_only_host_pool.available_size()
+            self.tree_cache.evict_host(shortfall)
+            # Host-only eviction skips nodes that still have GPU copies. Drop
+            # evictable device copies so those host leaves can be reclaimed.
+            # Prefixes pinned by in-flight requests remain protected.
+            self.tree_cache.evict(EvictParams(num_tokens=shortfall))
+            self.tree_cache.evict_host(shortfall)
             host = self.l2_only_host_pool.alloc(host_len)
         allocator = self.token_to_kv_pool_allocator
         swa_len = self._swa_tail_len(fill_len)

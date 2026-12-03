@@ -65,8 +65,10 @@ and queue lengths without copying device tensors for sampling.
 L2-only postpones GPU allocation; it does not automatically shrink or enlarge a
 preallocated GPU KV pool. Host space is shared by prefix copies and incoming
 suffixes. A host/device ratio of 1 can move the admission bottleneck to host
-memory. The current host-only leaf eviction path does not reclaim host copies
-of nodes that still reside on the device. Size the host pool with both prefix
+memory. On a staging allocation shortfall, the upstream reclaim sequence is
+host eviction, evictable GPU eviction, then host eviction again before retry.
+The GPU eviction makes eligible dual-resident nodes into host-only leaves;
+in-flight prefix locks remain protected. Size the host pool with both prefix
 retention and in-flight staging in mind, respecting the node's shared GTT budget.
 
 A 128K-input/1K-output test with 64K token hits reduced non-evictable FULL GPU
