@@ -223,6 +223,7 @@ def resolve_decode_retraction_backup(*, tp_worker: BaseTpWorker) -> str:
             and not is_hip()
             and not get_parallel().dcp_enabled
             and not disagg.disaggregation_decode_enable_radix_cache
+            and not disagg.disaggregation_decode_host_fallback
             # KV offload already owns a host pool; a second one double-books host memory.
             and not disagg.disaggregation_decode_enable_offload_kvcache
             and not priority_preemption
@@ -497,7 +498,11 @@ def build_kv_cache(
     with auto_size_hicache(
         params,
         hicache_draft_plan,
-        enabled=enable_hierarchical_cache or retraction_backup == "host_pool",
+        enabled=(
+            enable_hierarchical_cache
+            or retraction_backup == "host_pool"
+            or get_disagg().disaggregation_decode_host_fallback
+        ),
     ):
         tree_cache = create_tree_cache(tree_context)
 

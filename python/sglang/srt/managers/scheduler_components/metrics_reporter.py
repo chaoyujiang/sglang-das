@@ -1011,7 +1011,10 @@ class SchedulerMetricsReporter:
             msg += f"pre-allocated usage: {self.scheduler.disagg_decode_prealloc_queue.num_tokens_pre_allocated / self.scheduler.max_total_num_tokens:.2f}, "
             msg += f"#prealloc-req: {len(self.scheduler.disagg_decode_prealloc_queue.queue)}, "
             msg += f"#transfer-req: {len(self.scheduler.disagg_decode_transfer_queue.queue)}, "
-            if get_disagg().disaggregation_decode_host_receive_threshold < 1:
+            if (
+                get_disagg().disaggregation_decode_host_receive_threshold < 1
+                or get_disagg().disaggregation_decode_host_fallback
+            ):
                 msg += f"#host-receive-req: {self.stats.num_decode_host_receive_queue_reqs.total}, "
             msg += f"#retracted-req: {len(self.scheduler.disagg_decode_prealloc_queue.retracted_queue)}, "
 
@@ -1444,9 +1447,15 @@ class SchedulerMetricsReporter:
         self.stats.num_decode_deferred_kv_release_reqs = (
             self.scheduler.disagg_decode_transfer_queue.num_pending_deferred_releases()
         )
+        disagg = get_disagg()
         host_reqs = (
-            [req for req in transfer_queue if req.host_staged]
-            if get_disagg().disaggregation_decode_host_receive_threshold < 1
+            [
+                req
+                for req in transfer_queue
+                if req.host_staged or req.host_kv_stage is not None
+            ]
+            if disagg.disaggregation_decode_host_receive_threshold < 1
+            or disagg.disaggregation_decode_host_fallback
             else []
         )
         self.stats.num_decode_host_receive_queue_reqs = QueueCount.from_reqs(

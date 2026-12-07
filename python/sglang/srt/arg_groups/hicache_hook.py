@@ -41,9 +41,13 @@ def handle_hicache(server_args: Any):
             )
         return
 
-    # Skip all normalization when neither hicache nor decode-offload path is active.
+    decode_host_receive = (
+        cfg.disaggregation_decode_host_receive_threshold < 1
+        or cfg.disaggregation_decode_host_fallback
+    )
     if not (
-        cfg.enable_hierarchical_cache
+        decode_host_receive
+        or cfg.enable_hierarchical_cache
         or cfg.disaggregation_decode_enable_offload_kvcache
         or (
             cfg.disaggregation_mode == "decode"
@@ -54,7 +58,7 @@ def handle_hicache(server_args: Any):
 
     validate_hicache_host_memory_mode(server_args)
 
-    if cfg.disaggregation_decode_host_receive_threshold < 1:
+    if decode_host_receive:
         # The shared host pool must match KV transfer's per-layer buffers.
         declare_resolution(
             server_args, "handle_hicache", hicache_mem_layout="layer_first"
@@ -66,10 +70,7 @@ def handle_hicache(server_args: Any):
     # Step 2: Storage-layout normalization without changing io backend.
     resolve_storage_layout_compatibility(server_args)
     resolve_unified_memory_layout_io(server_args)
-    if (
-        cfg.disaggregation_decode_host_receive_threshold < 1
-        and cfg.hicache_mem_layout != "layer_first"
-    ):
+    if decode_host_receive and cfg.hicache_mem_layout != "layer_first":
         raise ValueError(
             f"The resolved HiCache storage layout {cfg.hicache_mem_layout!r} "
             "cannot share the layer_first decode host pool used by KV transfer"

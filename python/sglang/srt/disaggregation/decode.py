@@ -59,6 +59,10 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
     HiCacheRestoreGatedKVReceiver,
     HiCacheRestoreResult,
 )
+from sglang.srt.disaggregation.decode_host_fallback import (
+    DecodeHostKVStage,
+    v41_host_wire_buffers,
+)
 from sglang.srt.disaggregation.utils import (
     DisaggregationMode,
     KVClassType,
@@ -93,7 +97,11 @@ from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.allocation import ensure_mamba_capacity
 from sglang.srt.mem_cache.allocation_sizing import get_mamba_tracking_slots
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
-from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
+from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
+from sglang.srt.mem_cache.allocator.swa import (
+    SWATokenToKVPoolAllocator,
+    is_swa_req_ring,
+)
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
     EvictParams,
@@ -392,6 +400,13 @@ class DecodeRequest:
     hicache_restore_lock: Optional[TreeLock] = None
     hicache_load_consumer_index: int = -1
     hicache_restore_status: HiCacheRestoreResult = HiCacheRestoreResult.PENDING
+    host_kv_stage: Optional[DecodeHostKVStage] = None
+
+    @property
+    def has_device_kv(self) -> bool:
+        return not self.host_staged and (
+            self.host_kv_stage is None or self.req.kv.kv_allocated_len > 0
+        )
 
     @property
     def seqlen(self) -> int:
@@ -406,6 +421,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     """
     Store the requests that are preallocating.
     """
+
+    host_fallback_pool = None
 
     def __init__(
         self,
@@ -866,6 +883,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     kv_args.host_state_data_lens,
                     kv_args.host_state_item_lens,
                 ) = ([values] for values in host_state)
+        if get_disagg().disaggregation_decode_host_fallback:
+            self._configure_host_fallback(kv_args)
+
         if isinstance(self.token_to_kv_pool, DeepSeekV4TokenToKVPool):
             from sglang.srt.mem_cache.cp_cache_layer_split.transfer import (
                 configure_v4_transfer,
@@ -1580,6 +1600,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         failed_reqs = []
         preallocated_reqs = []
         num_device_preallocated = 0
+        num_host_fallback_preallocated = 0
         indices_to_remove = set()
 
         # We need to make sure that the sum of inflight tokens and allocatable tokens is greater than maximum input+output length of each inflight request
@@ -1830,6 +1851,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             elif swa_allocatable_tokens is not None:
                 swa_required_for_admission = full_required_for_admission
 
+            use_host_fallback = False
             if not self._prealloc_reservation_fits(
                 full_required_for_admission,
                 swa_required_for_admission,
@@ -1839,13 +1861,20 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 if prefix_match is not None and prefix_match.l1_prefix_len > 0:
                     self.tree_cache.unlock(decode_req.req.lock)
                     decode_req.req.lock = None
-                break
+                use_host_fallback = (
+                    swa_allocatable_tokens is None
+                    or swa_required_for_admission <= swa_allocatable_tokens
+                ) and self._can_stage_full_kv(
+                    decode_req, origin_input_len, required_alloc_tokens
+                )
+                if not use_host_fallback:
+                    break
 
             if swa_allocatable_tokens is not None:
                 reclaim_error = self._reclaim_swa_tail_capacity(
                     swa_len,
                     decode_req.req.rid,
-                    full_len=required_alloc_tokens,
+                    full_len=0 if use_host_fallback else required_alloc_tokens,
                 )
                 if reclaim_error is not None:
                     if prefix_match is not None and prefix_match.l1_prefix_len > 0:
@@ -2012,8 +2041,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     indices_to_remove.add(i)
                     continue
 
+                # The streaming injector reads the request's FULL page map.
+                # A host destination only gets that map after KV receipt.
                 pd_hidden_streaming = (
-                    not _is_hcu
+                    not use_host_fallback
+                    and not _is_hcu
                     and self.kv_manager.supports_pd_hidden_streaming()
                     and hasattr(self.scheduler.draft_worker, "inject_pd_hidden_chunk")
                 )
@@ -2047,6 +2079,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                         self.tree_cache.dec_lock_ref(decode_req.req.last_node)
                     failed_reqs.append(decode_req)
                     indices_to_remove.add(i)
+                    continue
+                if use_host_fallback and pd_hidden_window_rows > dspark_pool.size:
+                    # This request can still use streaming hidden on the GPU route.
                     continue
                 allocated_hidden_indices = dspark_pool.alloc(pd_hidden_window_rows)
                 if allocated_hidden_indices is None:
@@ -2091,12 +2126,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 if pp_size == 1:
                     pd_hidden_dst_indices = pd_hidden_dst_indices_by_pp.get(0)
 
-            dst_kv_indices = self._pre_alloc(
-                decode_req.req,
-                prefix_indices,
-                prefix_len,
-                total_prefix_len,
-            )
+            if use_host_fallback:
+                dst_kv_indices = self._reserve_host_fallback(
+                    decode_req, origin_input_len, required_alloc_tokens
+                ).host_indices
+                num_host_fallback_preallocated += 1
+            else:
+                dst_kv_indices = self._pre_alloc(
+                    decode_req.req,
+                    prefix_indices,
+                    prefix_len,
+                    total_prefix_len,
+                )
+                num_device_preallocated += 1
             decode_req.pd_hidden_dst_indices = pd_hidden_dst_indices
             decode_req.pd_hidden_dst_indices_by_pp = pd_hidden_dst_indices_by_pp
             decode_req.pd_hidden_pp_slices = pd_hidden_pp_slices
@@ -2112,7 +2154,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             full_allocatable_tokens = self._allocatable_token_budgets(
                 retractable_tokens=retractable_tokens,
                 count_retracted=True,
-                extra_reserved_reqs=num_device_preallocated + 1,
+                extra_reserved_reqs=num_device_preallocated,
                 hicache_reserved_tokens=reserved_restore_tokens,
             )
             if swa_allocatable_tokens is not None:
@@ -2120,16 +2162,17 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     retractable_tokens=retractable_tokens,
                     retractable_swa_tokens=retractable_swa_tokens,
                     count_retracted=True,
-                    extra_reserved_reqs=num_device_preallocated + 1,
+                    extra_reserved_reqs=(
+                        num_device_preallocated + num_host_fallback_preallocated
+                    ),
                 )
             decode_req.req.kv.cache_protected_len = total_prefix_len
 
             page_size = self.token_to_kv_pool_allocator.page_size
             kv_transfer_page_size = page_size
-            raw_kv_indices = self.req_to_token_pool.req_to_token[
-                decode_req.req.kv.req_pool_idx
-            ][total_prefix_len:origin_input_len]
-            if self.scheduler.enable_hisparse:
+            if use_host_fallback:
+                kv_indices = dst_kv_indices[:origin_input_len]
+            elif self.scheduler.enable_hisparse:
                 # Direct-to-host sends host/C4 rows; keep allocator.page_size
                 # logical and use the compressed page size only for these indices.
                 kv_transfer_page_size = getattr(
@@ -2140,6 +2183,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 kv_indices = dst_kv_indices[: origin_input_len - prefix_len]
             else:
                 # Only send delta indices (beyond prefix) to prefill.
+                raw_kv_indices = self.req_to_token_pool.req_to_token[
+                    decode_req.req.kv.req_pool_idx
+                ][total_prefix_len:origin_input_len]
                 kv_indices = (
                     self.token_to_kv_pool_allocator.translate_kv_indices_for_transfer(
                         raw_kv_indices
@@ -2171,6 +2217,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 if request_window is not None and uses_draft_swa_ring():
                     return request_window.page_indices(
                         int(decode_req.req.kv.req_pool_idx), window_start, seq_len
+                    )
+                if use_host_fallback:
+                    stage = decode_req.host_kv_stage
+                    assert (
+                        stage.swa_indices is not None
+                        and window_start >= stage.swa_start
+                    )
+                    return kv_to_page_indices(
+                        stage.swa_indices[
+                            window_start - stage.swa_start : seq_len - stage.swa_start
+                        ],
+                        page_size,
                     )
                 window_kv_indices_full = self.req_to_token_pool.req_to_token[
                     decode_req.req.kv.req_pool_idx, window_start:seq_len
@@ -2379,6 +2437,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             metadata_kwargs = {}
             if device_page_indices is not None:
                 metadata_kwargs["device_kv_indices"] = device_page_indices
+            if use_host_fallback:
+                metadata_kwargs["destination"] = KVTransferDestination.HOST
             if (
                 self._uses_dsv4_decode_radix_cache()
                 and envs.SGLANG_DEBUG_DSV4_DECODE_RADIX_TRANSFER.get()
@@ -2403,7 +2463,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 decode_prefix_len=total_prefix_len,
                 spec_metadata=spec_metadata,
             )
-            num_device_preallocated += 1
             preallocated_reqs.append(decode_req)
             indices_to_remove.add(i)
             if self.scheduler.enable_lora:
@@ -2456,6 +2515,157 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             self._submit_prefill_recompute(decode_req)
         self._num_published_destinations += 1
         decode_req.req.time_stats.set_decode_transfer_queue_entry_time()
+
+    def _configure_host_fallback(self, kv_args) -> None:
+        pool = self.token_to_kv_pool
+        allocator = self.token_to_kv_pool_allocator
+        parallel = get_parallel()
+        if (
+            not isinstance(pool, DeepSeekV4TokenToKVPool)
+            or pool.request_window is None
+            or type(allocator)
+            not in (
+                PagedTokenToKVPoolAllocator,
+                SWATokenToKVPoolAllocator,
+            )
+            or kv_args.num_draft_entries
+            or set(kv_args.state_types)
+            - {
+                StateType.DSV41_SWA_WINDOW,
+                StateType.DSV4_REQUEST_STATE,
+                StateType.SWA,
+                StateType.REQUEST_ROW,
+                StateType.PD_HIDDEN,
+            }
+            or parallel.attn_tp_size != 1
+            or parallel.attn_cp_size != 1
+            or parallel.pp_size != 1
+            or parallel.dcp_enabled
+            or not self.tree_cache.disable
+            or self.tree_cache.cache_controller is None
+        ):
+            raise ValueError(
+                "Decode host fallback requires V4.1 request-window KV, "
+                "separate paged allocation, no full draft KV, and decode "
+                "attention TP, CP, PP and DCP widths of one."
+            )
+
+        kv_args.host_kv_data_ptrs, kv_args.host_kv_data_lens = v41_host_wire_buffers(
+            self.tree_cache, kv_args.kv_data_ptrs, kv_args.kv_item_lens
+        )
+        kv_args.host_kv_item_lens = kv_args.kv_item_lens
+        self.host_fallback_pool = self.tree_cache.host_pool_group.get_pool(PoolName.KV)
+        logger.info(
+            "Decode host KV fallback enabled: %d FULL token slots in %d wire regions",
+            self.host_fallback_pool.available_size(),
+            len(kv_args.host_kv_data_ptrs),
+        )
+
+    def _host_fallback_full_allocator(self):
+        allocator = self.token_to_kv_pool_allocator
+        return (
+            allocator.full_attn_allocator
+            if self._uses_swa_tail_prealloc()
+            else allocator
+        )
+
+    def _can_stage_full_kv(
+        self, decode_req: DecodeRequest, prompt_len: int, num_tokens: int
+    ) -> bool:
+        return (
+            self.host_fallback_pool is not None
+            and not decode_req.is_rebootstrap
+            and not _is_fake_transfer(decode_req.req)
+            and decode_req.kv_receiver.supports_host_destination
+            and prompt_len == self._pre_alloc_fill_len(decode_req.req)
+            and self._host_fallback_full_allocator().available_size() < num_tokens
+            and num_tokens <= self.host_fallback_pool.available_size()
+        )
+
+    def _reserve_host_fallback(
+        self, decode_req: DecodeRequest, fill_len: int, num_tokens: int
+    ) -> DecodeHostKVStage:
+        allocator = self.token_to_kv_pool_allocator
+        host_indices = self.host_fallback_pool.alloc(num_tokens)
+        assert host_indices is not None
+        swa_indices = None
+        swa_len = self._swa_tail_len(fill_len)
+        swa_start = fill_len - swa_len
+        if self._uses_swa_tail_prealloc() and not is_swa_req_ring(allocator):
+            swa_indices = allocator.swa_attn_allocator.alloc(
+                ceil_align(swa_len, allocator.page_size)
+            )
+            assert swa_indices is not None
+
+        req = decode_req.req
+        slots = self.req_to_token_pool.alloc([req])
+        assert slots is not None
+        req.full_untruncated_fill_ids = req.origin_input_ids + req.output_ids
+        req.prefix_len = 0
+        req.extend_end = fill_len
+        if swa_indices is not None:
+            req.kv.set_evicted_seqlen(ComponentType.SWA, swa_start)
+        stage = DecodeHostKVStage(host_indices, fill_len, swa_indices, swa_start)
+        decode_req.host_kv_stage = stage
+        if self.scheduler.metrics_reporter.enable_metrics:
+            self.scheduler.metrics_collector.increment_decode_host_receive_reqs()
+        logger.debug("Staged FULL KV on host for rid=%s tokens=%d", req.rid, num_tokens)
+        return stage
+
+    def restore_host_fallback(self, decode_req: DecodeRequest) -> bool:
+        stage = decode_req.host_kv_stage
+        req = decode_req.req
+        if stage.copy_event is None:
+            num_tokens = len(stage.host_indices)
+            retractable_tokens = sum(
+                len(r.origin_input_ids) + len(r.output_ids)
+                for r in self.scheduler.running_batch.reqs
+            )
+            budget = self._allocatable_token_budgets(
+                retractable_tokens=retractable_tokens
+            )
+            if (
+                self._required_admission_tokens(req, num_tokens, 0, retractable_tokens)
+                > budget
+            ):
+                return False
+
+            full_indices = self._host_fallback_full_allocator().alloc(num_tokens)
+            if full_indices is None:
+                return False
+            if stage.swa_indices is not None:
+                allocator = self.token_to_kv_pool_allocator
+                allocator.clear_full_to_swa_mapping(full_indices)
+                allocator.set_full_to_swa_mapping(
+                    full_indices[stage.swa_start : stage.fill_len],
+                    stage.swa_indices[: stage.fill_len - stage.swa_start],
+                )
+            self.req_to_token_pool.write(
+                (req.kv.req_pool_idx, slice(0, stage.fill_len)),
+                full_indices[: stage.fill_len],
+            )
+            req.kv.kv_allocated_len = req.kv.kv_committed_len = stage.fill_len
+            stage.start_copy(self.tree_cache, full_indices)
+
+        if not stage.copy_event.query():
+            return False
+        self.host_fallback_pool.free(stage.host_indices)
+        decode_req.host_kv_stage = None
+        return True
+
+    def release_host_fallback(self, decode_req: DecodeRequest) -> None:
+        stage = decode_req.host_kv_stage
+        if stage.copy_event is not None:
+            stage.copy_event.synchronize()
+        self.host_fallback_pool.free(stage.host_indices)
+        decode_req.host_kv_stage = None
+        req = decode_req.req
+        if req.kv.kv_allocated_len > 0:
+            release_kv_cache(req, self.tree_cache, checkpoint=False)
+            return
+        if stage.swa_indices is not None:
+            self.token_to_kv_pool_allocator.swa_attn_allocator.free(stage.swa_indices)
+        self.req_to_token_pool.free(req)
 
     def _pre_alloc_host(self, decode_req: DecodeRequest) -> bool:
         seq_len = len(decode_req.req.origin_input_ids)
@@ -2591,7 +2801,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         return sum(
             decode_req.req.extend_end
             for decode_req in self.transfer_queue.queue
-            if not decode_req.host_staged
+            if decode_req.has_device_kv
         )
 
     def _need_space_for_single_req(
@@ -2615,7 +2825,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     def _active_req_count(self, extra_reserved_reqs: int = 0) -> int:
         return (
             len(self.scheduler.running_batch.reqs)
-            + sum(not r.host_staged for r in self.transfer_queue.queue)
+            + sum(r.has_device_kv for r in self.transfer_queue.queue)
             + len(self.scheduler.waiting_queue)
             + extra_reserved_reqs
         )
@@ -2730,7 +2940,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             )
 
         if n_active is None:
-            n_active = self._active_req_count(extra_reserved_reqs)
+            n_active = self._active_req_count(extra_reserved_reqs) + sum(
+                dr.host_kv_stage is not None and not dr.has_device_kv
+                for dr in self.transfer_queue.queue
+            )
         if reserved_tokens is None:
             reserved_tokens = self._active_reserved_tokens(n_active)
 
@@ -3337,7 +3550,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                     e,
                 )
             if (
-                receiver.kv_mgr.enable_deferred_decode_kv_release
+                decode_req.host_kv_stage is None
+                and receiver.kv_mgr.enable_deferred_decode_kv_release
                 and receiver.abort_notified
             ):
                 receiver.kv_mgr.register_deferred_abort_room(
@@ -3725,6 +3939,11 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         kv_manager._staging_handler = self.staging_handler
 
     def _release_request(self, decode_req: DecodeRequest) -> None:
+        if decode_req.host_kv_stage is not None:
+            self.scheduler.disagg_decode_prealloc_queue.release_host_fallback(
+                decode_req
+            )
+            return
         if self.enable_host_receive:
             discard_kv_cache_backup(decode_req.req, self.tree_cache, "host_pool")
             if decode_req.host_staged:
@@ -3819,7 +4038,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 )
                 if self.scheduler.enable_hisparse:
                     self.scheduler.hisparse_coordinator.request_finished(decode_req.req)
-                requires_host_drain = (
+                requires_host_drain = decode_req.host_kv_stage is not None or (
                     self.enable_host_receive and decode_req.host_staged
                 )
                 deferrable = (
@@ -3854,7 +4073,26 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 self._record_transfer_failure(failure_reason)
                 continue
             elif poll == KVPoll.Success:
-                if self.enable_host_receive and decode_req.host_staged:
+                if decode_req.host_kv_stage is not None or (
+                    self.enable_host_receive and decode_req.host_staged
+                ):
+                    prealloc_queue = self.scheduler.disagg_decode_prealloc_queue
+                    if not isinstance(decode_req.req.finished_reason, FINISH_ABORT):
+                        if decode_req.host_kv_stage is not None:
+                            try:
+                                if not prealloc_queue.restore_host_fallback(decode_req):
+                                    continue
+                            except Exception as error:
+                                message = f"Decode host KV copy failed: {error}"
+                                logger.exception(message)
+                                prepare_abort(
+                                    decode_req.req,
+                                    message,
+                                    status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                                )
+                                self._record_transfer_failure(message)
+                        elif not prealloc_queue.allocate_host_staged(decode_req):
+                            continue
                     if isinstance(decode_req.req.finished_reason, FINISH_ABORT):
                         self.scheduler.output_streamer.stream_output(
                             [decode_req.req], decode_req.req.return_logprob
@@ -3863,10 +4101,6 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                         decode_req.kv_receiver.clear()
                         decode_req.kv_receiver = None
                         indices_to_remove.add(i)
-                        continue
-                    if not self.scheduler.disagg_decode_prealloc_queue.allocate_host_staged(
-                        decode_req
-                    ):
                         continue
                 hidden_state = decode_req.pd_hidden_state
                 hidden_state.mark_kv_done()
@@ -4014,7 +4248,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 continue
             kv_mgr = decode_req.kv_receiver.kv_mgr
             drained = kv_mgr.is_abort_release_safe(room, required_acks)
-            if not drained and now < deadline:
+            if not drained and (decode_req.host_kv_stage is not None or now < deadline):
+                # Host destinations stay quarantined until the writer acknowledges.
                 still_held.append(
                     (decode_req, start_time, deadline, idx, required_acks)
                 )
@@ -4395,7 +4630,12 @@ class SchedulerDisaggregationDecodeMixin:
             self.polling_count = (self.polling_count + 1) % self.polling_interval
 
             if self.polling_count % self.polling_interval == 0:
-                if get_disagg().disaggregation_decode_host_receive_threshold == 1:
+                disagg = get_disagg()
+                host_receive = (
+                    disagg.disaggregation_decode_host_receive_threshold < 1
+                    or disagg.disaggregation_decode_host_fallback
+                )
+                if not host_receive:
                     req_conns, _ = self.disagg_decode_prealloc_queue.pop_preallocated()
                     self.disagg_decode_transfer_queue.extend(req_conns)
                 transferred_reqs = (
@@ -4406,7 +4646,7 @@ class SchedulerDisaggregationDecodeMixin:
                         # Direct-to-host: KV data already in host pool, skip staging
                         self.hisparse_coordinator.admit_request_direct(req)
                 self.waiting_queue.extend(transferred_reqs)
-                if get_disagg().disaggregation_decode_host_receive_threshold < 1:
+                if host_receive:
                     # Give completed host transfers device space before new arrivals.
                     req_conns, _ = self.disagg_decode_prealloc_queue.pop_preallocated()
                     self.disagg_decode_transfer_queue.extend(req_conns)

@@ -374,6 +374,7 @@ class TestDecodeQueueCleanup(CustomTestCase):
             req=req,
             kv_receiver=receiver,
             metadata_buffer_index=3,
+            host_kv_stage=None,
             hicache_restore_status=HiCacheRestoreResult.READY,
         )
 
@@ -488,6 +489,7 @@ class TestDecodeQueueCleanup(CustomTestCase):
             req=req,
             kv_receiver=receiver,
             metadata_buffer_index=3,
+            host_kv_stage=None,
             hicache_restore_status=HiCacheRestoreResult.READY,
         )
 

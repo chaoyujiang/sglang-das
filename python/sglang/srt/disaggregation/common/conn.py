@@ -204,6 +204,7 @@ class PrefillServerInfo:
 class PrefillRankInfo:
     rank_ip: str
     rank_port: int
+    supports_full_kv_host_receive: bool = False
 
     def __post_init__(self):
         self.rank_ip = str(self.rank_ip)
@@ -334,6 +335,8 @@ class CommonKVManager(BaseKVManager):
 
     kv_layout: Optional[str] = None
     dsv41_spec_layout: Optional[dict] = None
+
+    supports_full_kv_host_receive = False
 
     # Used by decode when the prefill reported Failed without a reason frame.
     DEFAULT_PREFILL_FAILURE_REASON = (
@@ -1603,6 +1606,7 @@ class CommonKVManager(BaseKVManager):
             "load_balance_method": get_parallel().load_balance_method,
             "enable_dsa_cache_layer_split": get_parallel().enable_dsa_cache_layer_split,
             "cp_cache_layer_split": self.cp_cache_layer_split,
+            "supports_full_kv_host_receive": self.supports_full_kv_host_receive,
             # Self-register the HTTP API port so the decode can derive the PD
             # retract rebootstrap /generate URL from bootstrap info instead of a
             # router-injected pd_rebootstrap_prefill_url.
@@ -3269,6 +3273,9 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             tp_group_table[pp_rank] = PrefillRankInfo(
                 rank_ip=rank_ip,
                 rank_port=rank_port,
+                supports_full_kv_host_receive=bool(
+                    data.get("supports_full_kv_host_receive", False)
+                ),
             )
 
             self._registered_count += 1

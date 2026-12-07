@@ -15,7 +15,13 @@ import numpy as np
 import numpy.typing as npt
 import zmq
 from prometheus_client import Counter
-from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
+
+from sglang.srt.disaggregation.base.conn import (
+    KVArgs,
+    KVPoll,
+    KVTransferDestination,
+    StateType,
+)
 from sglang.srt.disaggregation.common.conn import (
     ABORT_ACK_TAG,
     ABORT_TAG,
@@ -58,12 +64,12 @@ from sglang.srt.disaggregation.utils import (
     build_dsa_tail_transfer_blocks,
     build_transfer_entry_pairs,
     compute_mamba_state_slice_byte_blocks,
-    pack_state_types,
     is_elided_entry,
+    pack_state_types,
     resolve_dcp_dst_entry_indices,
+    resolve_state_component_dst_index,
     should_send_replicated_state,
     slice_dsa_tail_dst_ptrs_for_pp,
-    resolve_state_component_dst_index,
     unpack_state_types,
 )
 from sglang.srt.distributed.parallel_state import get_mooncake_transfer_engine
@@ -121,8 +127,9 @@ class TransferInfo:
     decode_prefix_len: Optional[int] = None
     dst_device_kv_indices: Optional[npt.NDArray[np.int32]] = None
     spec_metadata: Optional[dict] = None
-    # Note: always put the optional staging field at the final (it will be set through 'STAGING_RSP' pkg when needed)
+    # Staging is local state set by STAGING_RSP.
     staging: Optional[StagingTransferInfo] = None
+    host_destination: bool = False
 
     @classmethod
     def from_zmq(cls, msg: List[bytes]):
@@ -159,6 +166,7 @@ class TransferInfo:
                 if len(msg) > 10 and msg[10] != b""
                 else None
             ),
+            host_destination=len(msg) > 11 and msg[11] == b"host",
         )
 
 
@@ -193,6 +201,7 @@ class KVArgsRegisterInfo:
     staging_total_size: int = 0
     staging: Optional[StagingRegisterInfo] = None
     v4_transfer_metadata: dict = dataclasses.field(default_factory=dict)
+    dst_host_kv_ptrs: List[int] = dataclasses.field(default_factory=list)
 
     @classmethod
     def from_zmq(cls, msg: List[bytes]):
@@ -250,6 +259,11 @@ class KVArgsRegisterInfo:
             # Note: always put the staging field at the final
             staging=StagingRegisterInfo.from_zmq_fields(msg, 14, slot_ids_index=18),
             v4_transfer_metadata=decode_v4_transfer_metadata(msg),
+            dst_host_kv_ptrs=(
+                list(struct.unpack(f"{len(msg[23]) // 8}Q", msg[23]))
+                if len(msg) > 23 and msg[23]
+                else []
+            ),
         )
 
 
@@ -282,6 +296,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     supports_deferred_decode_kv_release = True
     PD_HIDDEN_CHUNK_READY_HEADER = b"PD_HIDDEN_CHUNK_READY"
     PD_HIDDEN_CHUNK_ACK_HEADER = b"PD_HIDDEN_CHUNK_ACK"
+
+    @property
+    def supports_full_kv_host_receive(self) -> bool:
+        return (
+            self.enable_deferred_decode_kv_release
+            and self.dcp_size == 1
+            and (self.is_mla_backend or self.is_hybrid_mla_backend)
+        )
 
     def __init__(
         self,
@@ -664,6 +686,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     regions.append((ptr, length))
 
         add(self.kv_args.kv_data_ptrs, self.kv_args.kv_data_lens)
+        add(self.kv_args.host_kv_data_ptrs, self.kv_args.host_kv_data_lens)
         add(self.kv_args.aux_data_ptrs, self.kv_args.aux_data_lens)
         for ptrs, lens in zip(
             self.kv_args.state_data_ptrs, self.kv_args.state_data_lens
@@ -3509,6 +3532,31 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         skip_kv, skip_state = self._get_dsa_cache_transfer_skip_flags(
                             target_rank_registration_info
                         )
+                        dst_kv_ptrs = target_rank_registration_info.dst_kv_ptrs
+                        if req.host_destination:
+                            host_ptrs = target_rank_registration_info.dst_host_kv_ptrs
+                            if (
+                                not self.supports_full_kv_host_receive
+                                or not host_ptrs
+                                or len(host_ptrs) != len(dst_kv_ptrs)
+                                or is_dcp_transfer
+                                or req.dst_device_kv_indices is not None
+                            ):
+                                failure_reason = (
+                                    "Mooncake host KV destination has no compatible "
+                                    "registered FULL buffers"
+                                )
+                                self.record_failure(kv_chunk.room, failure_reason)
+                                self.update_status(kv_chunk.room, KVPoll.Failed)
+                                self.sync_status_to_decode_endpoint(
+                                    req.endpoint,
+                                    req.dst_port,
+                                    req.room,
+                                    KVPoll.Failed,
+                                    prefill_unique_rank,
+                                )
+                                break
+                            dst_kv_ptrs = host_ptrs
                         if kv_chunk.kv_sent:
                             ret = 0
                         elif (
@@ -3556,7 +3604,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             ret = self.send_kvcache(
                                 req.mooncake_session_id,
                                 kv_chunk.prefill_kv_indices,
-                                target_rank_registration_info.dst_kv_ptrs,
+                                dst_kv_ptrs,
                                 chunked_dst_kv_indice,
                                 executor,
                                 dst_layer_ids=target_rank_registration_info.dst_kv_layer_ids,
@@ -4396,6 +4444,20 @@ class MooncakeKVSender(MooncakeFailureExceptionMixin, CommonKVSender):
 
 
 class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
+    @property
+    def supports_host_destination(self) -> bool:
+        peers = getattr(self, "bootstrap_infos", None)
+        return bool(
+            self.kv_mgr.kv_args.host_kv_data_ptrs
+            and peers
+            and all(peer.get("supports_full_kv_host_receive", False) for peer in peers)
+        )
+
+    def is_abort_release_safe(self) -> bool:
+        return self.kv_mgr.is_abort_release_safe(
+            self.bootstrap_room, len(self.bootstrap_infos)
+        )
+
     def __init__(
         self,
         mgr: MooncakeKVManager,
@@ -4496,6 +4558,17 @@ class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
                             packed_state_types,
                             encode_v4_transfer_metadata(self.kv_mgr.kv_args),
                         ]
+                        + (
+                            [
+                                b"".join(
+                                    struct.pack("Q", ptr)
+                                    for ptr in self.kv_mgr.kv_args.host_kv_data_ptrs
+                                )
+                            ]
+                            if self.kv_mgr.kv_args.host_kv_data_ptrs
+                            and bootstrap_info.get("supports_full_kv_host_receive")
+                            else []
+                        )
                     )
             except zmq.ZMQError:
                 self.kv_mgr.record_failure(
@@ -4515,6 +4588,7 @@ class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
         decode_prefix_len: Optional[int] = None,
         device_kv_indices: Optional[npt.NDArray[np.int32]] = None,
         spec_metadata: Optional[dict] = None,
+        destination: KVTransferDestination = KVTransferDestination.DEVICE,
     ):
         if self.bootstrap_infos is None:
             self.kv_mgr.record_failure(
@@ -4523,6 +4597,15 @@ class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
             )
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
             return
+
+        host_destination = destination == KVTransferDestination.HOST
+        if host_destination:
+            if not self.supports_host_destination or device_kv_indices is not None:
+                raise ValueError(
+                    "Mooncake peer cannot accept this host KV destination."
+                )
+            # A partial send can publish addresses before reporting failure.
+            self.init_time = time.time()
 
         self.chunk_staging_infos = []
         if (
@@ -4598,6 +4681,7 @@ class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
                                 else b""
                             ),
                         ]
+                        + ([b"host"] if host_destination and not is_dummy else [])
                     )
             except zmq.ZMQError:
                 self.invalidate_cached_bootstrap_infos()

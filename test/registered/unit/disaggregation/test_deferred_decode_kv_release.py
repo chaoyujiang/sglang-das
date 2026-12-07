@@ -690,10 +690,31 @@ def _make_decode_req(room, idx, mgr, n_prefill_ranks=1):
         req=SimpleNamespace(bootstrap_room=room),
         kv_receiver=receiver,
         metadata_buffer_index=idx,
+        host_kv_stage=None,
     )
 
 
 class TestResolveDeferredReleases(CustomTestCase):
+    def test_full_kv_host_destination_waits_past_device_timeout(self):
+        mgr = _make_manager()
+        q = _make_queue(timeout=-1)
+        entry = _make_decode_req(1, 2, mgr, n_prefill_ranks=2)
+        entry.host_kv_stage = object()
+        prealloc_queue = q.scheduler.disagg_decode_prealloc_queue = MagicMock()
+        generation = mgr.register_deferred_abort_room(1)
+        q._defer_release(entry)
+
+        mgr.note_abort_ack(1, 0, generation)
+        q.resolve_deferred_releases()
+        prealloc_queue.release_host_fallback.assert_not_called()
+        self.assertEqual(q.req_to_metadata_buffer_idx_allocator.freed, [])
+
+        mgr.note_abort_ack(1, 1, generation)
+        q.resolve_deferred_releases()
+        prealloc_queue.release_host_fallback.assert_called_once_with(entry)
+        self.assertEqual(q.req_to_metadata_buffer_idx_allocator.freed, [2])
+        self.assertEqual(q._deferred_releases, [])
+
     def test_host_release_requires_drain_on_every_rank_even_after_timeout(self):
         mgr = _make_manager()
         q = _make_queue(timeout=-1)
@@ -908,6 +929,7 @@ def _make_failed_req(mgr, room, idx, abort_notified, notifiable=True):
         metadata_buffer_index=idx,
         hicache_restore_status=None,
         host_staged=False,
+        host_kv_stage=None,
     )
 
 

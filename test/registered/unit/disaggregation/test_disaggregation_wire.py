@@ -1028,6 +1028,8 @@ class TestQwen4StateWire(unittest.TestCase):
             kv_data_lens=[],
             aux_data_ptrs=[],
             aux_data_lens=[],
+            host_kv_data_ptrs=None,
+            host_kv_data_lens=None,
             # 6 layers, 3 producers.
             state_data_ptrs=[[100, 101, 102, 103, 104, 105]],
             state_data_lens=[[4096, 0, 0, 4096, 0, 4096]],

@@ -81,6 +81,37 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
             "overhead without improving prefill performance."
         )
 
+    if cfg.disaggregation_decode_host_fallback:
+        if (
+            cfg.disaggregation_mode != "decode"
+            or cfg.disaggregation_transfer_backend != "mooncake"
+            or cfg.disaggregation_decode_allocation_policy != "early"
+        ):
+            raise ValueError(
+                "--disaggregation-decode-host-fallback requires Mooncake decode "
+                "with the early allocation policy."
+            )
+        if (
+            cfg.disaggregation_decode_enable_radix_cache
+            or cfg.enable_hierarchical_cache
+            or cfg.enable_unified_cache_external_linker
+            or cfg.disaggregation_decode_enable_offload_kvcache
+            or cfg.disaggregation_decode_retraction_backup == "host_pool"
+            or cfg.hicache_storage_backend is not None
+            or cfg.disaggregation_decode_host_receive_threshold < 1
+            or cfg.enable_hisparse
+            or cfg.enable_pd_role_switch
+            or cfg.enable_streaming_session
+            or envs.SGLANG_DISAGG_STAGING_BUFFER.get()
+            or not envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE.get()
+            or envs.SGLANG_RUST_SERVER.get()
+        ):
+            raise ValueError(
+                "Decode host fallback requires the Python Mooncake bootstrap, "
+                "drain acknowledgements, CPU-tensor retraction, and no other "
+                "decode cache, offload, or transport staging."
+            )
+
     if not 0 <= cfg.disaggregation_decode_host_receive_threshold <= 1:
         raise ValueError(
             "--disaggregation-decode-host-receive-threshold must be between 0 and 1"
