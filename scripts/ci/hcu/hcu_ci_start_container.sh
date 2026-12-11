@@ -38,6 +38,11 @@ set -euo pipefail
 #   HCU_CI_SHM_SIZE                         Docker shared-memory size. Defaults to 32g.
 #   HCU_CI_ENABLE_RDMA                      Set to 1 to expose RDMA devices, lock memory,
 #                                           and add IPC_LOCK. Defaults to disabled.
+#   HCU_CI_IN_K8S                           Set to 1 by the ARC K8s job template. Skips
+#                                           docker and prepares the current job container.
+
+# shellcheck disable=SC1091  # sibling helper; run shellcheck -x to follow it
+source "$(dirname "${BASH_SOURCE[0]}")/hcu_ci_k8s.sh"
 
 CUSTOM_IMAGE=""
 CONTAINER="${HCU_CI_CONTAINER:-${HCU_CI_CONTAINER_NAME:-ci_sglang}}"
@@ -81,7 +86,7 @@ echo "Using HCU Docker network mode: ${NETWORK_MODE}"
 echo "Using HCU Docker shared-memory size: ${SHM_SIZE}"
 
 # Pull only if not already present locally, unless explicitly skipped.
-if [[ -z "${HCU_CI_SKIP_PULL:-}" ]] && ! docker image inspect "${IMAGE}" >/dev/null 2>&1; then
+if ! hcu_ci_in_k8s && [[ -z "${HCU_CI_SKIP_PULL:-}" ]] && ! docker image inspect "${IMAGE}" >/dev/null 2>&1; then
   echo "Pulling Docker image: ${IMAGE}"
   docker pull "${IMAGE}"
 fi
@@ -91,6 +96,50 @@ DEVICE_FLAGS="${HCU_DEVICE_FLAGS:-${HCU_CI_DEVICE_FLAGS:---device=/dev/kfd --dev
 VISIBLE_DEVICES="${HCU_CI_VISIBLE_DEVICES:-}"
 DTK_ROOT="${HCU_DTK_ROOT:-/opt/dtk}"
 HCU_LD_LIBRARY_PATH="${HCU_LD_LIBRARY_PATH:-${DTK_ROOT}/hip/lib:${DTK_ROOT}/lib:${DTK_ROOT}/lib64:${DTK_ROOT}/hsa/lib:${DTK_ROOT}/llvm/lib:${DTK_ROOT}/dcc/gcvm/lib:${DTK_ROOT}/.hyhal/lib:${DTK_ROOT}/.hyhal/lib64:${DTK_ROOT}/.hyhal/rocm_smi/lib:${DTK_ROOT}/.hyhal/hydm/lib:/opt/hyhal/lib:/opt/hyhal/lib64}"
+
+# The list above only covers DTK itself; merge_ld_library_path() keeps the
+# image's own runtime directories (e.g. /opt/mpi/lib) next to it.
+
+# Fail at the source, with a readable message, instead of leaving the next step
+# to die on a dlopen() error from somewhere unrelated.
+check_torch_import() {
+  local merged="$1"
+  if LD_LIBRARY_PATH="${merged}" python3 -c "import torch" >/dev/null 2>&1; then
+    return 0
+  fi
+  echo "::error::'import torch' fails with LD_LIBRARY_PATH=${merged}" >&2
+  LD_LIBRARY_PATH="${merged}" python3 -c "import torch" || true
+  return 1
+}
+
+if hcu_ci_in_k8s; then
+  # The job already runs in ${IMAGE}; the job template provides the cards,
+  # /opt/hyhal, /dev/shm, /public and /ci_public. Recreate the paths and env
+  # that `docker run` below sets up, so later steps run unchanged.
+  echo "[hcu-ci] HCU_CI_IN_K8S=${HCU_CI_IN_K8S}; using the current job container instead of docker"
+  ln -sfn "${GITHUB_WORKSPACE:-$PWD}" /sglang-checkout
+  WHEEL_STAGING_HOST="${HCU_WHEEL_STAGING_ROOT:-}"
+  WHEEL_STAGING_CONTAINER="${HCU_WHEEL_STAGING_CONTAINER_ROOT:-/hcu-wheel-staging}"
+  if [[ -n "${WHEEL_STAGING_HOST}" && "${WHEEL_STAGING_HOST}" != "${WHEEL_STAGING_CONTAINER}" ]]; then
+    ln -sfn "${WHEEL_STAGING_HOST}" "${WHEEL_STAGING_CONTAINER}"
+  fi
+  mkdir -p /sgl-data/hf-cache /sgl-data/pip-cache
+  # The job container already carries the image's LD_LIBRARY_PATH; keep it.
+  MERGED_LD_LIBRARY_PATH="$(merge_ld_library_path "${HCU_LD_LIBRARY_PATH}" "${LD_LIBRARY_PATH:-}")"
+  check_torch_import "${MERGED_LD_LIBRARY_PATH}" || exit 1
+  {
+    echo "HF_HOME=/sgl-data/hf-cache"
+    echo "HF_HUB_ETAG_TIMEOUT=300"
+    echo "HF_HUB_DOWNLOAD_TIMEOUT=300"
+    echo "ROCM_PATH=${DTK_ROOT}"
+    echo "LD_LIBRARY_PATH=${MERGED_LD_LIBRARY_PATH}"
+    echo "SGLANG_IS_IN_CI=1"
+    echo "SGLANG_IS_IN_CI_HCU=1"
+    echo "SGLANG_USE_AITER=0"
+    echo "SGLANG_ROCM_USE_AITER_MOE=0"
+  } >> "${GITHUB_ENV:?GITHUB_ENV is required in K8s mode}"
+  exit 0
+fi
 
 VISIBLE_ENV_ARGS=()
 if [[ -n "${VISIBLE_DEVICES}" ]]; then
@@ -187,6 +236,14 @@ fi
 # Remove any leftover container from a previous run.
 docker rm -f "${CONTAINER}" >/dev/null 2>&1 || true
 
+# `-e LD_LIBRARY_PATH` replaces the image's value, so merge the image's own
+# runtime directories (e.g. /opt/mpi/lib) in explicitly.
+IMAGE_LD_LIBRARY_PATH="$(
+  docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "${IMAGE}" 2>/dev/null \
+    | sed -n 's/^LD_LIBRARY_PATH=//p' | tail -n 1
+)"
+CONTAINER_LD_LIBRARY_PATH="$(merge_ld_library_path "${HCU_LD_LIBRARY_PATH}" "${IMAGE_LD_LIBRARY_PATH}")"
+
 echo "Launching container: ${CONTAINER}"
 docker run -dt --user root --privileged \
   --network="${NETWORK_MODE}" \
@@ -209,7 +266,7 @@ docker run -dt --user root --privileged \
   -e HF_HUB_ETAG_TIMEOUT=300 \
   -e HF_HUB_DOWNLOAD_TIMEOUT=300 \
   -e ROCM_PATH="${DTK_ROOT}" \
-  -e LD_LIBRARY_PATH="${HCU_LD_LIBRARY_PATH}" \
+  -e LD_LIBRARY_PATH="${CONTAINER_LD_LIBRARY_PATH}" \
   "${VISIBLE_ENV_ARGS[@]}" \
   -e SGLANG_IS_IN_CI=1 \
   -e SGLANG_IS_IN_CI_HCU=1 \
@@ -222,3 +279,11 @@ docker run -dt --user root --privileged \
 
 # Git >= 2.35.2 refuses cross-user repos; mark the mount as safe.
 docker exec "${CONTAINER}" git config --global --add safe.directory /sglang-checkout
+
+if ! docker exec -e LD_LIBRARY_PATH="${CONTAINER_LD_LIBRARY_PATH}" "${CONTAINER}" \
+  python3 -c "import torch" >/dev/null 2>&1; then
+  echo "::error::'import torch' fails inside ${CONTAINER} with LD_LIBRARY_PATH=${CONTAINER_LD_LIBRARY_PATH}" >&2
+  docker exec -e LD_LIBRARY_PATH="${CONTAINER_LD_LIBRARY_PATH}" "${CONTAINER}" \
+    python3 -c "import torch" || true
+  exit 1
+fi
