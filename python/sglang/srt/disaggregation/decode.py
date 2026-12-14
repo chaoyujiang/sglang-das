@@ -2609,7 +2609,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         decode_req.host_kv_stage = stage
         if self.scheduler.metrics_reporter.enable_metrics:
             self.scheduler.metrics_collector.increment_decode_host_receive_reqs()
-        logger.debug("Staged FULL KV on host for rid=%s tokens=%d", req.rid, num_tokens)
+        logger.info("Staged FULL KV on host for rid=%s tokens=%d", req.rid, num_tokens)
         return stage
 
     def restore_host_fallback(self, decode_req: DecodeRequest) -> bool:
@@ -2651,6 +2651,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             return False
         self.host_fallback_pool.free(stage.host_indices)
         decode_req.host_kv_stage = None
+        logger.info("Restored FULL KV from host for rid=%s tokens=%d", getattr(req, "rid", None), stage.fill_len)
         return True
 
     def release_host_fallback(self, decode_req: DecodeRequest) -> None:

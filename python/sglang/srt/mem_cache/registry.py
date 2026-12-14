@@ -195,6 +195,15 @@ def create_unified_radix_cache(
         or get_disagg().disaggregation_decode_host_fallback
     ):
         cache.init_hicache(server_args, params)
+        if get_disagg().disaggregation_decode_host_fallback:
+            import torch.distributed as dist
+            from sglang.srt.runtime_context import get_parallel
+
+            # Host pools pin many GiB per rank. Let every rank finish before
+            # the scheduler creates its separate 60-second Gloo group.
+            tp_group = get_parallel().tp_group
+            if len(tp_group.ranks) > 1:
+                dist.barrier(group=tp_group.cpu_group)
         ctx.tp_worker.register_hicache_layer_transfer_counter(
             cache.cache_controller.layer_done_counter
         )
